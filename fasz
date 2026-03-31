@@ -2,12 +2,12 @@
 
 # ===== CONFIG =====
 ACTION="$1"                     # start / stop
-DELAY\_MS="${2:-150}"
+DELAY_MS="${2:-150}"
 JITTER="${3:-30}"
 LOSS="${4:-0}"
 
 # Több IP itt:
-TARGET\_IPS=("192.168.1.10" "192.168.1.20")
+TARGET_IPS=("192.168.1.10" "192.168.1.20")
 
 # ===== INTERFACE AUTO DETECT =====
 IFACE=$(ip route | grep default | awk '{print $5}' | head -n1)
@@ -24,14 +24,14 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # ===== STOP FUNCTION =====
-stop\_lag() {
+stop_lag() {
     echo "Lag kikapcsolása..."
 
     # TC szabályok törlése
     tc qdisc del dev "$IFACE" root 2>/dev/null
 
-    # Csak a saját Iptables szabályaink törlése (nem flusholjuk az egészet!)
-    for IP in "${TARGET\_IPS[@]}"; do
+    # Csak a saját Iptables szabályaink törlése
+    for IP in "${TARGET_IPS[@]}"; do
         iptables -t mangle -D OUTPUT -d "$IP" -j MARK --set-mark 1 2>/dev/null
         iptables -t mangle -D PREROUTING -s "$IP" -j MARK --set-mark 1 2>/dev/null
     done
@@ -40,14 +40,14 @@ stop\_lag() {
 }
 
 # ===== START FUNCTION =====
-start\_lag() {
+start_lag() {
     echo "Lag indítása..."
 
-    # Takarítás indulás előtt a duplikációk elkerülésére
-    stop\_lag >/dev/null 2>&1
+    # Takarítás indulás előtt
+    stop_lag >/dev/null 2>&1
 
     # IP-k markolása
-    for IP in "${TARGET\_IPS[@]}"; do
+    for IP in "${TARGET_IPS[@]}"; do
         iptables -t mangle -A OUTPUT -d "$IP" -j MARK --set-mark 1
         iptables -t mangle -A PREROUTING -s "$IP" -j MARK --set-mark 1
     done
@@ -56,16 +56,16 @@ start\_lag() {
     tc qdisc add dev "$IFACE" root handle 1: htb
     tc class add dev "$IFACE" parent 1: classid 1:1 htb rate 100mbit
 
-    tc qdisc add dev "$IFACE" parent 1:1 handle 10: netem \\
-        delay "${DELAY\_MS}ms" "${JITTER}ms" \\
+    tc qdisc add dev "$IFACE" parent 1:1 handle 10: netem \
+        delay "${DELAY_MS}ms" "${JITTER}ms" \
         loss "${LOSS}%"
 
     tc filter add dev "$IFACE" protocol ip parent 1:0 prio 1 handle 1 fw classid 1:1
 
     echo "Aktív:"
     echo "Interface: $IFACE"
-    echo "IP-k: ${TARGET\_IPS[\*]}"
-    echo "Delay: ${DELAY\_MS}ms"
+    echo "IP-k: ${TARGET_IPS[*]}"
+    echo "Delay: ${DELAY_MS}ms"
     echo "Jitter: ${JITTER}ms"
     echo "Loss: ${LOSS}%"
 }
@@ -73,14 +73,14 @@ start\_lag() {
 # ===== MAIN =====
 case "$ACTION" in
     start)
-        start\_lag
+        start_lag
         ;;
     stop)
-        stop\_lag
+        stop_lag
         ;;
-    \*)
+    *)
         echo "Használat:"
-        echo "  sudo ./lag.sh start [delay\_ms] [jitter] [loss%]"
-        echo "  sudo ./lag.sh stop"
+        echo "  sudo $0 start [delay_ms] [jitter] [loss%]"
+        echo "  sudo $0 stop"
         ;;
 esac
