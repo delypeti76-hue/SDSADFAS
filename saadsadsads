@@ -1,0 +1,86 @@
+#!/bin/bash
+
+# ===== CONFIG =====
+ACTION="$1"                     # start / stop
+DELAY\_MS="${2:-150}"
+JITTER="${3:-30}"
+LOSS="${4:-0}"
+
+# Több IP itt:
+TARGET\_IPS=("192.168.1.10" "192.168.1.20")
+
+# ===== INTERFACE AUTO DETECT =====
+IFACE=$(ip route | grep default | awk '{print $5}' | head -n1)
+
+if [ -z "$IFACE" ]; then
+    echo "Nem sikerült interface-t találni!"
+    exit 1
+fi
+
+# ===== ROOT CHECK =====
+if [ "$EUID" -ne 0 ]; then
+    echo "Futtasd sudo-val!"
+    exit 1
+fi
+
+# ===== STOP FUNCTION =====
+stop\_lag() {
+    echo "Lag kikapcsolása..."
+
+    # TC szabályok törlése
+    tc qdisc del dev "$IFACE" root 2>/dev/null
+
+    # Csak a saját Iptables szabályaink törlése (nem flusholjuk az egészet!)
+    for IP in "${TARGET\_IPS[@]}"; do
+        iptables -t mangle -D OUTPUT -d "$IP" -j MARK --set-mark 1 2>/dev/null
+        iptables -t mangle -D PREROUTING -s "$IP" -j MARK --set-mark 1 2>/dev/null
+    done
+
+    echo "Kész."
+}
+
+# ===== START FUNCTION =====
+start\_lag() {
+    echo "Lag indítása..."
+
+    # Takarítás indulás előtt a duplikációk elkerülésére
+    stop\_lag >/dev/null 2>&1
+
+    # IP-k markolása
+    for IP in "${TARGET\_IPS[@]}"; do
+        iptables -t mangle -A OUTPUT -d "$IP" -j MARK --set-mark 1
+        iptables -t mangle -A PREROUTING -s "$IP" -j MARK --set-mark 1
+    done
+
+    # TC setup
+    tc qdisc add dev "$IFACE" root handle 1: htb
+    tc class add dev "$IFACE" parent 1: classid 1:1 htb rate 100mbit
+
+    tc qdisc add dev "$IFACE" parent 1:1 handle 10: netem \\
+        delay "${DELAY\_MS}ms" "${JITTER}ms" \\
+        loss "${LOSS}%"
+
+    tc filter add dev "$IFACE" protocol ip parent 1:0 prio 1 handle 1 fw classid 1:1
+
+    echo "Aktív:"
+    echo "Interface: $IFACE"
+    echo "IP-k: ${TARGET\_IPS[\*]}"
+    echo "Delay: ${DELAY\_MS}ms"
+    echo "Jitter: ${JITTER}ms"
+    echo "Loss: ${LOSS}%"
+}
+
+# ===== MAIN =====
+case "$ACTION" in
+    start)
+        start\_lag
+        ;;
+    stop)
+        stop\_lag
+        ;;
+    \*)
+        echo "Használat:"
+        echo "  sudo ./lag.sh start [delay\_ms] [jitter] [loss%]"
+        echo "  sudo ./lag.sh stop"
+        ;;
+esac
