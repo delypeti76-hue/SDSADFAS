@@ -1,73 +1,163 @@
 #!/bin/bash
 
-# ===== CONFIG =====
-ACTION="$1"                     # start / stop
-DELAY_MS="${2:-150}"
-JITTER="${3:-30}"
-LOSS="${4:-0}"
+# ===== KONFIGURÁCIÓ =====
+ACTION="$1"
+DELAY_MS="${2:-200}"
+JITTER="${3:-50}"
+LOSS="${4:-5}"
+BANDWIDTH_LIMIT="${5:-100}"      # Mbit/s limit
+PACKET_DUPLICATION="${6:-0}"      # % packet duplication
+CORRUPTION="${7:-0}"              # % packet corruption
+REORDER="${8:-0}"                 # % packet reordering
+REORDER_GAP="${9:-5}"             # reordering gap
 
-# Több IP itt:
-TARGET_IPS=("192.168.1.10" "192.168.1.20")
+# Több cél IP
+TARGET_IPS=("192.168.1.10" "192.168.1.20" "192.168.1.30" "192.168.1.1")
 
-# ===== INTERFACE AUTO DETECT =====
+# Port specifikus támadások (üres = minden port)
+TARGET_PORTS=("80" "443" "22" "53" "8080")
+
+# Protocol filter (tcp/udp/all)
+PROTOCOL="${10:-all}"
+
+# ===== INTERFACE AUTODETECT =====
 IFACE=$(ip route | grep default | awk '{print $5}' | head -n1)
 
 if [ -z "$IFACE" ]; then
-    echo "Nem sikerült interface-t találni!"
+    echo "[!] Nem sikerült interface-t találni!"
     exit 1
 fi
 
 # ===== ROOT CHECK =====
 if [ "$EUID" -ne 0 ]; then
-    echo "Futtasd sudo-val!"
+    echo "[!] Futtasd sudo-val!"
     exit 1
 fi
 
 # ===== STOP FUNCTION =====
 stop_lag() {
-    echo "Lag kikapcsolása..."
-
-    # TC szabályok törlése
+    echo "[*] Lag kikapcsolása és teljes cleanup..."
+    
+    # TC szabályok teljes törlése
     tc qdisc del dev "$IFACE" root 2>/dev/null
-
-    # Csak a saját Iptables szabályaink törlése
-    for IP in "${TARGET_IPS[@]}"; do
-        iptables -t mangle -D OUTPUT -d "$IP" -j MARK --set-mark 1 2>/dev/null
-        iptables -t mangle -D PREROUTING -s "$IP" -j MARK --set-mark 1 2>/dev/null
-    done
-
-    echo "Kész."
+    tc qdisc del dev "$IFACE" ingress 2>/dev/null
+    
+    # IPTables szabályok törlése a mangle táblából
+    iptables -t mangle -F 2>/dev/null
+    iptables -t mangle -X 2>/dev/null
+    
+    # NAT törlés ha volt
+    iptables -t nat -F 2>/dev/null
+    
+    # nf_conntrack reset (opcionális)
+    conntrack -F 2>/dev/null
+    
+    echo "[✓] Kész. Minden szabály törölve."
 }
 
-# ===== START FUNCTION =====
+# ===== ADVANCED START FUNCTION =====
 start_lag() {
-    echo "Lag indítása..."
-
-    # Takarítás indulás előtt
+    echo "[*] Erősített lag/hálózati stressz teszt indítása..."
+    echo "[!] FIGYELEM: Ez a script komoly hálózati degradációt okozhat!"
+    
+    # Teljes cleanup indulás előtt
     stop_lag >/dev/null 2>&1
-
-    # IP-k markolása
+    sleep 1
+    
+    # 1. IPTABLES - Fejlett markolás (source/destination)
+    echo "[*] IPTables szabályok alkalmazása..."
+    iptables -t mangle -N LAG_CONTROL 2>/dev/null
+    
     for IP in "${TARGET_IPS[@]}"; do
-        iptables -t mangle -A OUTPUT -d "$IP" -j MARK --set-mark 1
-        iptables -t mangle -A PREROUTING -s "$IP" -j MARK --set-mark 1
+        # Output (lokális -> target)
+        iptables -t mangle -A OUTPUT -d "$IP" -j LAG_CONTROL
+        
+        # Input (target -> lokális)
+        iptables -t mangle -A INPUT -s "$IP" -j LAG_CONTROL
+        
+        # Forward ha van routing
+        iptables -t mangle -A FORWARD -d "$IP" -j LAG_CONTROL
+        iptables -t mangle -A FORWARD -s "$IP" -j LAG_CONTROL
     done
-
-    # TC setup
-    tc qdisc add dev "$IFACE" root handle 1: htb
-    tc class add dev "$IFACE" parent 1: classid 1:1 htb rate 100mbit
-
-    tc qdisc add dev "$IFACE" parent 1:1 handle 10: netem \
-        delay "${DELAY_MS}ms" "${JITTER}ms" \
-        loss "${LOSS}%"
-
-    tc filter add dev "$IFACE" protocol ip parent 1:0 prio 1 handle 1 fw classid 1:1
-
-    echo "Aktív:"
-    echo "Interface: $IFACE"
-    echo "IP-k: ${TARGET_IPS[*]}"
-    echo "Delay: ${DELAY_MS}ms"
-    echo "Jitter: ${JITTER}ms"
-    echo "Loss: ${LOSS}%"
+    
+    # Port specifikus szűrés
+    for PORT in "${TARGET_PORTS[@]}"; do
+        if [ "$PROTOCOL" = "tcp" ] || [ "$PROTOCOL" = "all" ]; then
+            iptables -t mangle -A LAG_CONTROL -p tcp --dport "$PORT" -j MARK --set-mark 1
+            iptables -t mangle -A LAG_CONTROL -p tcp --sport "$PORT" -j MARK --set-mark 1
+        fi
+        if [ "$PROTOCOL" = "udp" ] || [ "$PROTOCOL" = "all" ]; then
+            iptables -t mangle -A LAG_CONTROL -p udp --dport "$PORT" -j MARK --set-mark 1
+            iptables -t mangle -A LAG_CONTROL -p udp --sport "$PORT" -j MARK --set-mark 1
+        fi
+    done
+    
+    # Ha nincs port spec, akkor minden forgalom
+    iptables -t mangle -A LAG_CONTROL -j MARK --set-mark 1
+    
+    # 2. TC - Advanced Queueing Discipline
+    echo "[*] TC (Traffic Control) konfigurálása..."
+    
+    # Root qdisc törlés és HTB setup
+    tc qdisc add dev "$IFACE" root handle 1: htb default 30
+    
+    # Main class - bandwidth limit
+    tc class add dev "$IFACE" parent 1: classid 1:1 htb rate "${BANDWIDTH_LIMIT}mbit" ceil "${BANDWIDTH_LIMIT}mbit"
+    
+    # Priority queue for normal traffic
+    tc class add dev "$IFACE" parent 1:1 classid 1:10 htb rate 1mbit ceil "${BANDWIDTH_LIMIT}mbit" prio 0
+    tc class add dev "$IFACE" parent 1:1 classid 1:20 htb rate 5mbit ceil "${BANDWIDTH_LIMIT}mbit" prio 1
+    
+    # Attacked traffic class
+    tc class add dev "$IFACE" parent 1:1 classid 1:30 htb rate 10kbit ceil "${BANDWIDTH_LIMIT}mbit" prio 2
+    
+    # Netem qdisc a támadott forgalomra (összetett hatások)
+    tc qdisc add dev "$IFACE" parent 1:30 handle 30: netem \
+        delay "${DELAY_MS}ms" "${JITTER}ms" distribution normal \
+        loss "${LOSS}%" \
+        duplicate "${PACKET_DUPLICATION}%" \
+        corrupt "${CORRUPTION}%" \
+        reorder "${REORDER}%" gap "${REORDER_GAP}" \
+        limit 10000
+    
+    # FIFO queue for normal traffic
+    tc qdisc add dev "$IFACE" parent 1:10 handle 10: pfifo limit 1000
+    tc qdisc add dev "$IFACE" parent 1:20 handle 20: pfifo limit 1000
+    
+    # Filter: markolt csomagok a támadott osztályba
+    tc filter add dev "$IFACE" protocol ip parent 1:0 prio 1 handle 1 fw classid 1:30
+    
+    # 3. EXTRA: ingress policing (bejövő forgalom korlátozása)
+    tc qdisc add dev "$IFACE" ingress
+    tc filter add dev "$IFACE" parent ffff: protocol ip prio 1 u32 match ip src 0.0.0.0/0 police rate "${BANDWIDTH_LIMIT}mbit" burst 10mbit drop
+    
+    # 4. Kernel paraméterek tuning (aggressive)
+    echo "[*] Kernel paraméterek tuningolása..."
+    sysctl -w net.ipv4.tcp_congestion_control=reno >/dev/null 2>&1
+    sysctl -w net.core.rmem_max=2500000 >/dev/null 2>&1
+    sysctl -w net.core.wmem_max=2500000 >/dev/null 2>&1
+    
+    # 5. ARP poisoning prevention kikapcsolása (opcionális, nagyobb stressz)
+    echo 0 > /proc/sys/net/ipv4/conf/all/arp_ignore 2>/dev/null
+    echo 0 > /proc/sys/net/ipv4/conf/all/arp_announce 2>/dev/null
+    
+    echo ""
+    echo "[✓] ERŐSÍTETT LAG AKTÍV!"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "  Interface      : $IFACE"
+    echo "  Target IPs     : ${TARGET_IPS[*]}"
+    echo "  Target Ports   : ${TARGET_PORTS[*]}"
+    echo "  Protocol       : $PROTOCOL"
+    echo "  ──────────────────────────────────────"
+    echo "  Delay          : ${DELAY_MS}ms ± ${JITTER}ms"
+    echo "  Packet Loss    : ${LOSS}%"
+    echo "  Duplication    : ${PACKET_DUPLICATION}%"
+    echo "  Corruption     : ${CORRUPTION}%"
+    echo "  Reorder        : ${REORDER}% (gap:${REORDER_GAP})"
+    echo "  Bandwidth Cap  : ${BANDWIDTH_LIMIT} Mbit/s"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo "[!] Kilépéshez: sudo $0 stop"
 }
 
 # ===== MAIN =====
@@ -78,9 +168,31 @@ case "$ACTION" in
     stop)
         stop_lag
         ;;
+    status)
+        echo "[*] Jelenlegi TC állapot:"
+        tc qdisc show dev "$IFACE"
+        echo ""
+        echo "[*] IPTables mangle szabályok:"
+        iptables -t mangle -L -n -v | head -20
+        ;;
     *)
         echo "Használat:"
-        echo "  sudo $0 start [delay_ms] [jitter] [loss%]"
+        echo "  sudo $0 start [delay] [jitter] [loss] [bandwidth] [dup] [corrupt] [reorder] [reorder_gap] [protocol]"
         echo "  sudo $0 stop"
+        echo "  sudo $0 status"
+        echo ""
+        echo "Paraméterek:"
+        echo "  delay       - késleltetés ms-ban (default: 200)"
+        echo "  jitter      - ingadozás ms-ban (default: 50)"
+        echo "  loss        - csomagvesztés % (default: 5)"
+        echo "  bandwidth   - sávszélesség limit Mbit/s (default: 100)"
+        echo "  dup         - csomagduplikáció % (default: 0)"
+        echo "  corrupt     - csomagkorrupció % (default: 0)"
+        echo "  reorder     - csomagátrendezés % (default: 0)"
+        echo "  reorder_gap - átrendezési gap (default: 5)"
+        echo "  protocol    - tcp/udp/all (default: all)"
+        echo ""
+        echo "Példa (brutális teszt):"
+        echo "  sudo $0 start 500 100 25 10 10 5 15 8 tcp"
         ;;
 esac
